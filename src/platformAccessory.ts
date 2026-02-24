@@ -11,6 +11,7 @@ export class SharkIQAccessory {
   private service: Service
   private dockedStatusService: Service
   private vacuumPausedService: Service
+  private batteryService: Service
 
   constructor(
     private readonly platform: SharkIQPlatform,
@@ -62,6 +63,18 @@ export class SharkIQAccessory {
     this.vacuumPausedService.getCharacteristic(this.platform.Characteristic.On)
       .onSet(this.setPaused.bind(this))
       .onGet(this.getPaused.bind(this))
+
+    // Battery Service
+    const batteryUUID = UUIDGen.generate(`${serial_number}-battery`)
+    this.batteryService = this.accessory.getService('Battery')
+      || this.accessory.addService(this.platform.Service.Battery, 'Battery', batteryUUID)
+    this.batteryService.setCharacteristic(this.platform.Characteristic.Name, `${device._name.toString()} Battery`)
+    this.batteryService.getCharacteristic(this.platform.Characteristic.BatteryLevel)
+      .onGet(this.getBatteryLevel.bind(this))
+    this.batteryService.getCharacteristic(this.platform.Characteristic.StatusLowBattery)
+      .onGet(this.getStatusLowBattery.bind(this))
+    this.batteryService.getCharacteristic(this.platform.Characteristic.ChargingState)
+      .onGet(this.getChargingState.bind(this))
 
     this.updateStates()
 
@@ -125,7 +138,7 @@ export class SharkIQAccessory {
     this.log.debug('Triggering GET Vacuum States')
     let vacuumDocked = false
 
-    await this.device.update([Properties.DOCKED_STATUS, Properties.OPERATING_MODE, Properties.POWER_MODE])
+    await this.device.update([Properties.DOCKED_STATUS, Properties.OPERATING_MODE, Properties.POWER_MODE, Properties.BATTERY_CAPACITY, Properties.CHARGING_STATUS])
       .then((delay) => {
         this.dockedDelay = delay
       })
@@ -154,7 +167,62 @@ export class SharkIQAccessory {
     }
     this.dockedStatusService.updateCharacteristic(this.platform.Characteristic.ContactSensorState, vacuumDocked)
 
-    this.log.debug('Vacuum Docked:', vacuumDocked, 'Vacuum Active:', vacuumActive, 'Power Mode:', power_mode)
+    // Update battery status
+    const batteryLevel = this.device.get_property_value(Properties.BATTERY_CAPACITY)
+    const chargingStatus = this.device.get_property_value(Properties.CHARGING_STATUS)
+    if (typeof batteryLevel === 'number') {
+      const clampedLevel = Math.max(0, Math.min(100, batteryLevel))
+      this.batteryService.updateCharacteristic(this.platform.Characteristic.BatteryLevel, clampedLevel)
+      this.batteryService.updateCharacteristic(
+        this.platform.Characteristic.StatusLowBattery,
+        clampedLevel < 20
+          ? this.platform.Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW
+          : this.platform.Characteristic.StatusLowBattery.BATTERY_LEVEL_NORMAL,
+      )
+    }
+    if (chargingStatus !== undefined) {
+      this.batteryService.updateCharacteristic(
+        this.platform.Characteristic.ChargingState,
+        chargingStatus === 1
+          ? this.platform.Characteristic.ChargingState.CHARGING
+          : this.platform.Characteristic.ChargingState.NOT_CHARGING,
+      )
+    }
+
+    this.log.debug('Vacuum Docked:', vacuumDocked, 'Vacuum Active:', vacuumActive, 'Power Mode:', power_mode, 'Battery:', batteryLevel, 'Charging:', chargingStatus)
+  }
+
+  // Get battery level
+  async getBatteryLevel(): Promise<number> {
+    this.log.debug('Triggering GET Battery Level')
+    await this.device.update([Properties.BATTERY_CAPACITY])
+    const level = this.device.get_property_value(Properties.BATTERY_CAPACITY)
+    if (typeof level === 'number') {
+      return Math.max(0, Math.min(100, level))
+    }
+    return 0
+  }
+
+  // Get low battery status
+  async getStatusLowBattery(): Promise<number> {
+    this.log.debug('Triggering GET Status Low Battery')
+    await this.device.update([Properties.BATTERY_CAPACITY])
+    const level = this.device.get_property_value(Properties.BATTERY_CAPACITY)
+    if (typeof level === 'number' && level < 20) {
+      return this.platform.Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW
+    }
+    return this.platform.Characteristic.StatusLowBattery.BATTERY_LEVEL_NORMAL
+  }
+
+  // Get charging state
+  async getChargingState(): Promise<number> {
+    this.log.debug('Triggering GET Charging State')
+    await this.device.update([Properties.CHARGING_STATUS])
+    const chargingStatus = this.device.get_property_value(Properties.CHARGING_STATUS)
+    if (chargingStatus === 1) {
+      return this.platform.Characteristic.ChargingState.CHARGING
+    }
+    return this.platform.Characteristic.ChargingState.NOT_CHARGING
   }
 
   // Update paused and active state on switch
