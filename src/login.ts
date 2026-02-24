@@ -70,6 +70,16 @@ export class Login {
           }
         }
       } else {
+        // Try direct Auth0 password login first (works on all platforms, no Puppeteer/captcha needed)
+        try {
+          await this.directLogin(email, password)
+          this.log.info('Successfully logged in via direct Auth0 password grant.')
+          return
+        } catch (directError) {
+          this.log.debug(`Direct login failed: ${directError}`)
+          this.log.debug('Falling back to legacy login methods...')
+        }
+
         if (platform === 'linux' && architecure === 'arm64') {
           this.log.warn(`${platform} ${architecure} architecture does not support automatic login. Please use OAuth code login method.`)
 
@@ -104,6 +114,87 @@ export class Login {
           return Promise.reject(error)
         }
       }
+    }
+  }
+
+  /**
+   * Direct login using Auth0 Resource Owner Password Grant.
+   * This bypasses Puppeteer and captcha entirely by requesting tokens
+   * directly from the Auth0 endpoint, then exchanging the id_token
+   * for Ayla credentials.
+   *
+   * Works for both US and EU regions.
+   */
+  private async directLogin(email: string, password: string): Promise<void> {
+    const oauthConfig = this.europe ? global_vars.EU_OAUTH : global_vars.OAUTH
+    const loginUrl = this.europe ? global_vars.EU_LOGIN_URL : global_vars.LOGIN_URL
+
+    this.log.debug('Attempting direct Auth0 password grant...')
+
+    // Step 1: Auth0 Resource Owner Password Grant
+    const tokenRequestBody = {
+      grant_type: 'password',
+      client_id: oauthConfig.CLIENT_ID,
+      username: email,
+      password,
+      scope: 'openid profile email offline_access',
+    }
+
+    const tokenResponse = await fetch(oauthConfig.TOKEN_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Auth0-Client': oauthConfig.AUTH0_CLIENT,
+      },
+      body: JSON.stringify(tokenRequestBody),
+    })
+
+    if (!tokenResponse.ok) {
+      const errorText = await tokenResponse.text()
+      return Promise.reject(new Error(`Auth0 password grant failed (HTTP ${tokenResponse.status}): ${errorText}`))
+    }
+
+    const tokenData = await tokenResponse.json()
+    this.log.debug('Auth0 token obtained successfully.')
+
+    if (!tokenData.id_token) {
+      return Promise.reject(new Error('Auth0 response missing id_token'))
+    }
+
+    // Step 2: Exchange id_token for Ayla credentials
+    const aylaResponse = await fetch(`${loginUrl}/api/v1/token_sign_in`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        app_id: this.app_id,
+        app_secret: this.app_secret,
+        token: tokenData.id_token,
+      }),
+    })
+
+    if (!aylaResponse.ok) {
+      const errorText = await aylaResponse.text()
+      return Promise.reject(new Error(`Ayla token exchange failed (HTTP ${aylaResponse.status}): ${errorText}`))
+    }
+
+    const aylaTokenData = await aylaResponse.json()
+    const dateNow = new Date()
+    aylaTokenData.expiration = addSeconds(dateNow, aylaTokenData.expires_in)
+    this.log.debug('Ayla auth data obtained, saving...')
+
+    try {
+      await setAuthData(this.auth_file, aylaTokenData)
+    } catch (error) {
+      return Promise.reject(new Error(`${error}`))
+    }
+
+    // Clean up OAuth file if it exists (no longer needed)
+    try {
+      await removeFile(this.oauth_file)
+    } catch {
+      // OAuth file may not exist, that's fine
     }
   }
 
